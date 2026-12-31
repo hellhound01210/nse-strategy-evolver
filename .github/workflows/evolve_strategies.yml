@@ -1,0 +1,71 @@
+name: Evolve NSE Strategies
+
+on:
+  schedule:
+    # Twice weekly (Wed & Sat at 02:30 UTC / 08:00 IST)
+    - cron: "30 2 * * 3,6"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Track to evolve"
+        required: true
+        default: "both"
+        type: choice
+        options:
+          - both
+          - cnc_swing
+          - mis_intraday
+      generations:
+        description: "Generations per run"
+        required: true
+        default: "2"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  evolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore persistent evolution state from Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p evolution_state
+          gh release download evolution-state --dir evolution_state --clobber || echo "No prior state found; starting fresh."
+
+      - name: Run self-learning evolution
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ID: ${{ secrets.TELEGRAM_ID }}
+        run: |
+          MODE="${{ github.event.inputs.mode || 'both' }}"
+          GENS="${{ github.event.inputs.generations || '2' }}"
+          python3 run_evolver.py --mode "$MODE" --generations "$GENS"
+
+      - name: Persist updated evolution state to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view evolution-state >/dev/null 2>&1; then
+            gh release upload evolution-state evolution_state/* --clobber
+          else
+            gh release create evolution-state evolution_state/* \
+              --title "Persistent Evolution State" \
+              --notes "Auto-updated ledger, population, and Hall of Fame."
+          fi
