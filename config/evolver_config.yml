@@ -4,44 +4,52 @@ data_sources:
   local_data_dir: "data_cache"
   state_dir: "evolution_state"
 
+llm:
+  waterfall_models:
+    - "gemini-3.8-flash"
+    - "gemini-3.6-flash"
+    - "gemini-3.5-flash-lite"
+    - "gemini-3.1-flash-lite"
+  research_questions_per_run: 3
+  strategies_per_run: 8
+  max_retries_transient: 2
+  rpm_wait_seconds: 45
+
 splits:
   evolve_start: "2021-01-01"
   evolve_end: "2023-12-31"
   wf_val_start: "2024-01-01"
   wf_val_end: "2024-12-31"
-  sealed_oos_start: "2025-01-01"   # Physically blocked unless --unlock-oos-vault is passed
+  sealed_oos_start: "2025-01-01"
 
 modes:
   cnc_swing:
-    base_cost_bps: 32.0            # 20 bps STT + ~6 bps brokerage/DP/fees + ~6 bps slippage
-    stress_cost_bps: 64.0          # 2x friction stress gate
+    base_cost_bps: 32.0
+    stress_cost_bps: 64.0
     force_eod_exit: false
     hold_days_bounds: [2, 5]
   mis_intraday:
-    base_cost_bps: 15.3            # 2.5 bps STT + ~5.8 bps brokerage/fees + ~7 bps slippage
-    stress_cost_bps: 30.6          # 2x friction stress gate
+    base_cost_bps: 15.3
+    stress_cost_bps: 30.6
     force_eod_exit: true
-    eod_exit_hhmm: "15:15"
+    eod_exit_hhmm: 1515
     hold_days_bounds: [0, 0]
 
 execution:
-  max_bar_volume_participation: 0.015  # 1.5% cap of entry 5m bar rupee volume
-  assumed_order_value_inr: 100000.0    # ₹1L per leg for liquidity filtering
+  max_bar_volume_participation: 0.015
+  assumed_order_value_inr: 100000.0
   max_concurrent_positions: 5
   embargo_trading_days: 5
   cv_folds: 5
 
 kill_gates:
-  min_trades_total: 120            # >= 30/year across 2021-2024
-  min_positive_folds: 4            # Out of 5 chronological folds
-  min_stress_pf: 1.05              # Net Profit Factor at 2x cost
-  max_active_params: 5             # Strict complexity ceiling
-  min_micro_1m_retention: 0.80     # >= 80% expectancy retained on 1m bars
+  min_trades_total: 120
+  min_positive_folds: 4
+  min_stress_pf: 1.05
+  max_active_params: 5
+  min_micro_1m_retention: 0.80
 
 evolution:
-  population_size: 16              # Genomes per generation (fast on 2-core GHA)
-  elite_count: 4
-  mutation_rate: 0.35
   use_meta_labeling: true
   meta_prob_threshold: 0.55
   occam_penalty_per_param: 0.04
