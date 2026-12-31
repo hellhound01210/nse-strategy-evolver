@@ -18,13 +18,18 @@ from engine.primitives import assert_zero_lookahead, build_all_primitives
 def send_telegram(msg: str) -> None:
     token, chat_id = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_ID")
     if not token or not chat_id:
+        print("[TELEGRAM] Skipped: TELEGRAM_BOT_TOKEN or TELEGRAM_ID missing.")
         return
     try:
-        requests.post(
-            f"[https://api.telegram.org/bot](https://api.telegram.org/bot){token}/sendMessage",
+        r = requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
             json={"chat_id": chat_id, "text": msg, "parse_mode": "Markdown"},
             timeout=15,
         )
+        if r.status_code != 200:
+            print(f"[TELEGRAM] HTTP {r.status_code}: {r.text[:200]}")
+        else:
+            print("[TELEGRAM] Message sent successfully.")
     except Exception as exc:
         print(f"[TELEGRAM] Error: {exc}")
 
@@ -42,9 +47,7 @@ def main() -> None:
     cutoff = cfg["splits"]["wf_val_end"]
 
     raw_5m = load_5m_bundle(ds["cache_5m_url"], ds["local_data_dir"], cutoff, args.unlock_oos_vault)
-    # Startup automated lookahead self-test
-    sample_sym = next(iter(raw_5m))
-    assert_zero_lookahead(raw_5m[sample_sym])
+    assert_zero_lookahead(raw_5m[next(iter(raw_5m))])
 
     bars_5m, _ = build_all_primitives(raw_5m)
     del raw_5m
@@ -96,8 +99,7 @@ def main() -> None:
                 best_fit = res["fitness"]
                 hof = res
                 send_telegram(
-                    f"*New Champion ({mode})*\n"
-                    f"Thesis: {res['thesis']}\n"
+                    f"*New Champion (`{mode}`)*\n"
                     f"DSL: `{res['dsl_entry']}`\n"
                     f"Fitness: `{res['fitness']}` | DSR: `{res['dsr']}`\n"
                     f"WF Sharpe/Calmar: `{res['wf_sharpe']} / {res['wf_calmar']}`\n"
@@ -106,13 +108,26 @@ def main() -> None:
 
         if new_rows:
             updated = pd.concat([ledger, pd.DataFrame(new_rows)], ignore_index=True)
-            # Never overwrite a non-empty ledger with fewer rows
             if len(updated) >= len(ledger):
                 updated.to_parquet(l_path, index=False)
         h_path.write_text(json.dumps(hof, indent=2))
 
+    # End-of-run summary sent on every run
+    summary = [f"*NSE Evolver Run Complete* (Phase A: `{res_model}`)"]
+    for ev in notebook[-len(exps):]:
+        summary.append(
+            f"• `{ev['verdict']}` | 1D `{ev['fwd_1d_bps']} bps` | Folds `{ev['folds_aligned']}/5` | N `{ev['events']}`"
+        )
+    for mode in modes:
+        lp = state_dir / f"ledger_{mode}.parquet"
+        if lp.exists():
+            ldf = pd.read_parquet(lp)
+            best_pf2 = float(ldf["pf_stress_2x"].max()) if not ldf.empty else 0.0
+            passes = int((ldf["status"] == "PASS").sum()) if not ldf.empty else 0
+            summary.append(f"• `{mode}`: Trials `{len(ldf)}` | Passes `{passes}` | Best PF2x `{best_pf2:.2f}`")
     if client.warnings:
-        send_telegram("*NSE Evolver Model Alert*\n" + "\n".join(client.warnings))
+        summary.append("*Model Warnings:*\n" + "\n".join(client.warnings))
+    send_telegram("\n".join(summary))
 
 
 if __name__ == "__main__":
