@@ -29,7 +29,7 @@ def send_telegram(msg: str) -> None:
         if r.status_code != 200:
             print(f"[TELEGRAM] HTTP {r.status_code}: {r.text[:200]}")
         else:
-            print("[TELEGRAM] Message sent successfully.")
+            print("[TELEGRAM] Alert sent successfully.")
     except Exception as exc:
         print(f"[TELEGRAM] Error: {exc}")
 
@@ -112,22 +112,8 @@ def main() -> None:
                 updated.to_parquet(l_path, index=False)
         h_path.write_text(json.dumps(hof, indent=2))
 
-    # End-of-run summary sent on every run
-    summary = [f"*NSE Evolver Run Complete* (Phase A: `{res_model}`)"]
-    for ev in notebook[-len(exps):]:
-        summary.append(
-            f"• `{ev['verdict']}` | 1D `{ev['fwd_1d_bps']} bps` | Folds `{ev['folds_aligned']}/5` | N `{ev['events']}`"
-        )
-    for mode in modes:
-        lp = state_dir / f"ledger_{mode}.parquet"
-        if lp.exists():
-            ldf = pd.read_parquet(lp)
-            best_pf2 = float(ldf["pf_stress_2x"].max()) if not ldf.empty else 0.0
-            passes = int((ldf["status"] == "PASS").sum()) if not ldf.empty else 0
-            summary.append(f"• `{mode}`: Trials `{len(ldf)}` | Passes `{passes}` | Best PF2x `{best_pf2:.2f}`")
     if client.warnings:
-        summary.append("*Model Warnings:*\n" + "\n".join(client.warnings))
-    send_telegram("\n".join(summary))
+        send_telegram("*NSE Evolver Model Alert*\n" + "\n".join(client.warnings))
 
 
 if __name__ == "__main__":
