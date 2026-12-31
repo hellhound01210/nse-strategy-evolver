@@ -100,6 +100,7 @@ def _simulate_dsl_5m(
     min_rupee_vol = exec_cfg["assumed_order_value_inr"] / exec_cfg["max_bar_volume_participation"]
     force_eod = mode_cfg["force_eod_exit"]
     eod_hhmm = int(mode_cfg.get("eod_exit_hhmm", 1515))
+    atr_col = "atr_1d" if mode == "cnc_swing" else "atr_1h"
 
     records = []
     for sym, df in bars_5m.items():
@@ -122,7 +123,7 @@ def _simulate_dsl_5m(
         highs = df["high"].to_numpy()
         lows = df["low"].to_numpy()
         closes = df["close"].to_numpy()
-        atr = df["atr20"].to_numpy()
+        atr = df[atr_col].to_numpy()
         rupee_vol = df["rupee_vol"].to_numpy()
         circuit = df["is_circuit"].to_numpy()
         rvol = df["rvol"].to_numpy()
@@ -274,8 +275,15 @@ def evaluate_dsl_strategy(
     gates, evo_cfg, exec_cfg = cfg["kill_gates"], cfg["evolution"], cfg["execution"]
     mode_cfg = cfg["modes"][mode]
     expr = strat["dsl_entry"]
-    stop_atr = float(np.clip(strat["stop_atr_mult"], 1.2, 3.5))
-    target_atr = float(np.clip(strat["target_atr_mult"], 1.8, 6.0))
+
+    # Horizon-matched ATR scaling: Daily ATR for CNC Swing, 1H ATR for MIS Intraday
+    if mode == "cnc_swing":
+        stop_atr = float(np.clip(strat["stop_atr_mult"] * 0.5, 0.5, 2.0))
+        target_atr = float(np.clip(strat["target_atr_mult"] * 0.6, 1.2, 4.0))
+    else:
+        stop_atr = float(np.clip(strat["stop_atr_mult"] * 0.7, 0.8, 2.5))
+        target_atr = float(np.clip(strat["target_atr_mult"] * 0.8, 1.5, 4.5))
+
     hb = mode_cfg["hold_days_bounds"]
     hold_days = 0 if mode == "mis_intraday" else int(np.clip(strat.get("hold_days", 3), hb[0], hb[1]))
 
@@ -295,7 +303,7 @@ def evaluate_dsl_strategy(
         res["fail_reason"] = f"INVALID_DSL:{str(exc)[:40]}"
         return res
 
-    k_params = dsl_params + 2  # + stop_atr + target_atr
+    k_params = dsl_params + 2
     if k_params > gates["max_active_params"]:
         res["fail_reason"] = "FAIL_PARAM_CAP"
         return res
@@ -330,7 +338,6 @@ def evaluate_dsl_strategy(
         res["fail_reason"] = "FAIL_1M_MICRO"
         return res
 
-    # Walk-Forward 2024 + Embargoed LightGBM Meta-Labeling
     feats = ["rvol", "atr_pct", "dist_vwap", "minute_of_day", "breadth_ratio", "nifty_ret_1d"]
     split_dt = pd.Timestamp(cfg["splits"]["evolve_end"])
     emb_dt = split_dt + pd.Timedelta(days=exec_cfg["embargo_trading_days"])
