@@ -1,0 +1,54 @@
+name: Verify Sealed OOS Vault (Manual Only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Hall of Fame track to audit on 2025-2026"
+        required: true
+        default: "cnc_swing"
+        type: choice
+        options:
+          - cnc_swing
+          - mis_intraday
+
+concurrency:
+  group: nse-strategy-evolver-state
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  audit_oos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download Hall of Fame from evolution-state Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p evolution_state
+          gh release download evolution-state --dir evolution_state --clobber
+
+      - name: Run Sealed 2025-2026 OOS Audit
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ID: ${{ secrets.TELEGRAM_ID }}
+        run: python3 verify_oos_vault.py --mode "${{ github.event.inputs.mode }}"
+
+      - name: Record OOS Vault open in Release log
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload evolution-state evolution_state/oos_audit_log.json --clobber
