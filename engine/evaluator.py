@@ -86,9 +86,32 @@ def run_event_study(
     return out
 
 
+def _apply_portfolio_slots(trades: pd.DataFrame, max_slots: int) -> pd.DataFrame:
+    """Enforces a realistic max_slots concurrent portfolio cap prioritized by cross-sectional RS & RVOL."""
+    if trades.empty:
+        return trades
+    ordered = trades.sort_values(["entry_ts", "priority"], ascending=[True, False])
+    active = []  # list of (exit_ts, symbol)
+    keep_idx = []
+
+    for row in ordered.itertuples():
+        e_ts = row.entry_ts
+        active = [(ex, s) for ex, s in active if ex > e_ts]
+        if len(active) >= max_slots:
+            continue
+        if any(s == row.symbol for _, s in active):
+            continue
+        active.append((row.exit_ts, row.symbol))
+        keep_idx.append(row.Index)
+
+    return ordered.loc[keep_idx].sort_values("entry_ts").reset_index(drop=True)
+
+
 def _simulate_dsl_5m(
     expr: str,
     mode: str,
+    direction: str,
+    exit_mode: str,
     stop_atr: float,
     target_atr: float,
     hold_days: int,
@@ -100,7 +123,9 @@ def _simulate_dsl_5m(
     min_rupee_vol = exec_cfg["assumed_order_value_inr"] / exec_cfg["max_bar_volume_participation"]
     force_eod = mode_cfg["force_eod_exit"]
     eod_hhmm = int(mode_cfg.get("eod_exit_hhmm", 1515))
+    cost_frac = mode_cfg["base_cost_bps"] / 10000.0
     atr_col = "atr_1d" if mode == "cnc_swing" else "atr_1h"
+    is_long = (direction == "long") or (mode == "cnc_swing")
 
     records = []
     for sym, df in bars_5m.items():
@@ -132,6 +157,7 @@ def _simulate_dsl_5m(
         min_day = df["minute_of_day"].to_numpy()
         breadth = df["breadth_ratio"].to_numpy()
         nret = df["nifty_ret_1d"].to_numpy()
+        rs_rank = df["rs_rank_5d"].to_numpy()
 
         n = len(df)
         next_free = 0
@@ -145,10 +171,18 @@ def _simulate_dsl_5m(
             entry_px = float(opens[ei])
             if entry_px <= 0:
                 continue
-            stop_px = entry_px - stop_atr * float(atr[i])
-            target_px = entry_px + target_atr * float(atr[i])
-            entry_date = dates[ei]
+            e_atr = float(atr[i])
+            risk_dist = stop_atr * e_atr
 
+            if is_long:
+                stop_px = entry_px - risk_dist
+                target_px = entry_px + target_atr * e_atr
+            else:
+                stop_px = entry_px + risk_dist
+                target_px = entry_px - target_atr * e_atr
+
+            init_stop = stop_px
+            entry_date = dates[ei]
             exit_idx, exit_px = ei, float(closes[ei])
             days_held, last_date = 0, entry_date
 
@@ -157,33 +191,47 @@ def _simulate_dsl_5m(
                     days_held += 1
                     last_date = dates[j]
 
-                # Realistic gap-through fills on overnight opens
-                if opens[j] <= stop_px:
-                    exit_idx, exit_px = j, float(opens[j])
-                    break
-                if opens[j] >= target_px:
-                    exit_idx, exit_px = j, float(opens[j])
-                    break
-                # Conservative intrabar ordering: stop before target
-                if lows[j] <= stop_px:
-                    exit_idx, exit_px = j, stop_px
-                    break
-                if highs[j] >= target_px:
-                    exit_idx, exit_px = j, target_px
-                    break
-                if force_eod and (dates[j] > entry_date or hhmm[j] >= eod_hhmm):
-                    exit_idx, exit_px = j, float(closes[j])
-                    break
-                if not force_eod and days_held >= hold_days and hhmm[j] >= 1510:
-                    exit_idx, exit_px = j, float(closes[j])
-                    break
+                if is_long:
+                    if opens[j] <= stop_px:
+                        exit_idx, exit_px = j, float(opens[j]); break
+                    if exit_mode != "atr_trail" and opens[j] >= target_px:
+                        exit_idx, exit_px = j, float(opens[j]); break
+                    if lows[j] <= stop_px:
+                        exit_idx, exit_px = j, stop_px; break
+                    if exit_mode != "atr_trail" and highs[j] >= target_px:
+                        exit_idx, exit_px = j, target_px; break
+                    if exit_mode == "atr_trail" and highs[j] > entry_px:
+                        stop_px = max(stop_px, float(highs[j]) - risk_dist)
+                    elif exit_mode == "breakeven_trail" and highs[j] >= entry_px + risk_dist:
+                        stop_px = max(stop_px, entry_px * (1.0 + cost_frac))
+                else:
+                    if opens[j] >= stop_px:
+                        exit_idx, exit_px = j, float(opens[j]); break
+                    if exit_mode != "atr_trail" and opens[j] <= target_px:
+                        exit_idx, exit_px = j, float(opens[j]); break
+                    if highs[j] >= stop_px:
+                        exit_idx, exit_px = j, stop_px; break
+                    if exit_mode != "atr_trail" and lows[j] <= target_px:
+                        exit_idx, exit_px = j, target_px; break
+                    if exit_mode == "atr_trail" and lows[j] < entry_px:
+                        stop_px = min(stop_px, float(lows[j]) + risk_dist)
+                    elif exit_mode == "breakeven_trail" and lows[j] <= entry_px - risk_dist:
+                        stop_px = min(stop_px, entry_px * (1.0 - cost_frac))
 
+                if force_eod and (dates[j] > entry_date or hhmm[j] >= eod_hhmm):
+                    exit_idx, exit_px = j, float(closes[j]); break
+                if not force_eod and days_held >= hold_days and hhmm[j] >= 1510:
+                    exit_idx, exit_px = j, float(closes[j]); break
+
+            gross_ret = ((exit_px - entry_px) / entry_px) if is_long else ((entry_px - exit_px) / entry_px)
+            prio = (float(rs_rank[i]) if is_long else (1.0 - float(rs_rank[i]))) + 0.1 * min(float(rvol[i]), 5.0)
             records.append(
                 {
-                    "symbol": sym, "entry_ts": ts[ei], "exit_ts": ts[exit_idx],
+                    "symbol": sym, "direction": "long" if is_long else "short",
+                    "entry_ts": ts[ei], "exit_ts": ts[exit_idx],
                     "entry_date": entry_date, "exit_date": dates[exit_idx],
-                    "entry_px": entry_px, "stop_px": stop_px, "target_px": target_px,
-                    "gross_ret": (exit_px - entry_px) / entry_px,
+                    "entry_px": entry_px, "stop_px": init_stop, "target_px": target_px,
+                    "gross_ret": gross_ret, "priority": prio,
                     "rvol": float(rvol[i]), "atr_pct": float(atr_pct[i]),
                     "dist_vwap": float(dist_vwap[i]), "minute_of_day": float(min_day[i]),
                     "breadth_ratio": float(breadth[i]), "nifty_ret_1d": float(nret[i]),
@@ -191,7 +239,8 @@ def _simulate_dsl_5m(
             )
             next_free = exit_idx + 1
 
-    return pd.DataFrame(records).sort_values("entry_ts").reset_index(drop=True) if records else pd.DataFrame()
+    raw_df = pd.DataFrame(records)
+    return _apply_portfolio_slots(raw_df, exec_cfg["max_concurrent_positions"])
 
 
 def _profit_factor(rets: np.ndarray) -> float:
@@ -245,22 +294,54 @@ def _lazy_micro_verify_1m(trades: pd.DataFrame, store_1m: Lazy1mStore, cost_bps:
             e_idx = int(np.searchsorted(ts1, row.exit_ts, side="right"))
             if s_idx >= e_idx:
                 continue
+            is_long = row.direction == "long"
             ex_px = float(cl1[e_idx - 1])
             for k in range(s_idx, e_idx):
-                if op1[k] <= row.stop_px:
-                    ex_px = float(op1[k]); break
-                if op1[k] >= row.target_px:
-                    ex_px = float(op1[k]); break
-                if lo1[k] <= row.stop_px:
-                    ex_px = row.stop_px; break
-                if hi1[k] >= row.target_px:
-                    ex_px = row.target_px; break
+                if is_long:
+                    if op1[k] <= row.stop_px:
+                        ex_px = float(op1[k]); break
+                    if op1[k] >= row.target_px:
+                        ex_px = float(op1[k]); break
+                    if lo1[k] <= row.stop_px:
+                        ex_px = row.stop_px; break
+                    if hi1[k] >= row.target_px:
+                        ex_px = row.target_px; break
+                else:
+                    if op1[k] >= row.stop_px:
+                        ex_px = float(op1[k]); break
+                    if op1[k] <= row.target_px:
+                        ex_px = float(op1[k]); break
+                    if hi1[k] >= row.stop_px:
+                        ex_px = row.stop_px; break
+                    if lo1[k] <= row.target_px:
+                        ex_px = row.target_px; break
+            ret1 = ((ex_px - row.entry_px) / row.entry_px) if is_long else ((row.entry_px - ex_px) / row.entry_px)
             r5.append(row.gross_ret - cost)
-            r1.append(((ex_px - row.entry_px) / row.entry_px) - cost)
+            r1.append(ret1 - cost)
 
     if len(r5) < 10 or np.mean(r5) <= 0:
         return 0.0 if len(r5) >= 10 else 1.0
     return float(np.mean(r1) / np.mean(r5))
+
+
+def _check_param_fragility(
+    expr: str, mode: str, direction: str, exit_mode: str,
+    stop_atr: float, target_atr: float, hold_days: int,
+    bars_5m: Dict[str, pd.DataFrame], cfg: Dict, pf_stress_base: float,
+) -> bool:
+    """±15% parameter perturbation gate: rejects fragile overfit cliffs."""
+    stress_c = cfg["modes"][mode]["stress_cost_bps"]
+    for scale in (0.85, 1.15):
+        t_pert = _simulate_dsl_5m(
+            expr, mode, direction, exit_mode,
+            stop_atr * scale, target_atr * scale, hold_days, bars_5m, cfg,
+        )
+        if len(t_pert) < 60:
+            return False
+        pf_p = _profit_factor((t_pert["gross_ret"] - stress_c / 10000.0).to_numpy())
+        if pf_p < 0.75 * pf_stress_base:
+            return False
+    return True
 
 
 def evaluate_dsl_strategy(
@@ -275,8 +356,11 @@ def evaluate_dsl_strategy(
     gates, evo_cfg, exec_cfg = cfg["kill_gates"], cfg["evolution"], cfg["execution"]
     mode_cfg = cfg["modes"][mode]
     expr = strat["dsl_entry"]
+    direction = "long" if mode == "cnc_swing" else strat.get("direction", "long")
+    exit_mode = strat.get("exit_mode", "fixed_bracket")
+    if exit_mode not in ("fixed_bracket", "atr_trail", "breakeven_trail"):
+        exit_mode = "fixed_bracket"
 
-    # Horizon-matched ATR scaling: Daily ATR for CNC Swing, 1H ATR for MIS Intraday
     if mode == "cnc_swing":
         stop_atr = float(np.clip(strat["stop_atr_mult"] * 0.5, 0.5, 2.0))
         target_atr = float(np.clip(strat["target_atr_mult"] * 0.6, 1.2, 4.0))
@@ -287,10 +371,11 @@ def evaluate_dsl_strategy(
     hb = mode_cfg["hold_days_bounds"]
     hold_days = 0 if mode == "mis_intraday" else int(np.clip(strat.get("hold_days", 3), hb[0], hb[1]))
 
-    sid = hashlib.sha1(f"{mode}|{expr}|{stop_atr:.2f}|{target_atr:.2f}|{hold_days}".encode()).hexdigest()[:12]
+    sid = hashlib.sha1(f"{mode}|{direction}|{exit_mode}|{expr}|{stop_atr:.2f}|{target_atr:.2f}|{hold_days}".encode()).hexdigest()[:12]
     res = {
-        "strategy_id": sid, "mode": mode, "thesis": strat.get("thesis", ""),
-        "dsl_entry": expr, "stop_atr_mult": stop_atr, "target_atr_mult": target_atr, "hold_days": hold_days,
+        "strategy_id": sid, "mode": mode, "direction": direction, "exit_mode": exit_mode,
+        "thesis": strat.get("thesis", ""), "dsl_entry": expr,
+        "stop_atr_mult": stop_atr, "target_atr_mult": target_atr, "hold_days": hold_days,
         "fitness": -999.0, "status": "FAIL", "fail_reason": "",
         "trades": 0, "folds_pos": 0, "pf_base": 0.0, "pf_stress_2x": 0.0,
         "wf_sharpe": 0.0, "wf_calmar": 0.0, "max_dd": 1.0, "dsr": 0.0,
@@ -308,7 +393,7 @@ def evaluate_dsl_strategy(
         res["fail_reason"] = "FAIL_PARAM_CAP"
         return res
 
-    trades = _simulate_dsl_5m(expr, mode, stop_atr, target_atr, hold_days, bars_5m, cfg)
+    trades = _simulate_dsl_5m(expr, mode, direction, exit_mode, stop_atr, target_atr, hold_days, bars_5m, cfg)
     res["trades"] = len(trades)
     if len(trades) < gates["min_trades_total"]:
         res["fail_reason"] = "FAIL_MIN_TRADES"
@@ -336,6 +421,11 @@ def evaluate_dsl_strategy(
     res["micro_retention_1m"] = round(micro_ret, 4)
     if micro_ret < gates["min_micro_1m_retention"]:
         res["fail_reason"] = "FAIL_1M_MICRO"
+        return res
+
+    # Gate 6: ±15% Parameter Fragility Gate
+    if not _check_param_fragility(expr, mode, direction, exit_mode, stop_atr, target_atr, hold_days, bars_5m, cfg, pf_stress):
+        res["fail_reason"] = "FAIL_FRAGILE_CLIFF"
         return res
 
     feats = ["rvol", "atr_pct", "dist_vwap", "minute_of_day", "breadth_ratio", "nifty_ret_1d"]
