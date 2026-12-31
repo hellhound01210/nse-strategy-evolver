@@ -8,26 +8,28 @@ PRIMITIVE_COLUMNS = (
     # Price action & order-flow proxies (5m, shifted 1 bar)
     "rvol", "atr_pct", "squeeze_ratio", "dist_vwap", "body_ratio",
     "lower_wick_ratio", "upper_wick_ratio", "clv", "gap_pct", "minute_of_day",
-    # 5m causal market structure (HH/HL/LH/LL, BOS, CHoCH, confirmed reversals)
+    # 5m causal market structure (event pulses use 6-bar / 30m causal recency window)
     "trend_5m", "bos_bull_5m", "bos_bear_5m", "choch_bull_5m", "choch_bear_5m",
     "conf_rev_bull_5m", "conf_rev_bear_5m",
     # 15m & 1H causal market structure
     "trend_15m", "choch_bull_15m", "conf_rev_bull_15m",
     "trend_1h", "bos_bull_1h", "conf_rev_bull_1h",
-    # Multi-timeframe FVG mitigation (unfilled bullish/bearish FVG tap)
+    # Multi-timeframe FVG mitigation
     "in_bull_fvg_5m", "in_bear_fvg_5m", "in_bull_fvg_15m", "in_bull_fvg_1h",
     # Multi-timeframe S/R distance (normalized by ATR) & liquidity sweeps
     "dist_sup_5m", "dist_res_5m", "dist_sup_1h", "dist_res_1h", "dist_sup_1d", "dist_res_1d",
     "sweep_low_5m", "sweep_high_5m",
-    # Demand / Supply zone taps (causal displacement order blocks)
-    "in_demand_5m", "in_demand_1h",
+    # Demand & Supply zone taps (causal displacement order blocks)
+    "in_demand_5m", "in_demand_1h", "in_supply_5m", "in_supply_1h",
     # Market & cross-sectional context (known pre-open)
-    "breadth_ratio", "nifty_above_ema50", "nifty_ret_1d",
+    "rs_rank_5d", "breadth_ratio", "nifty_above_ema50", "nifty_ret_1d",
 )
+
+EVENT_RECENCY_BARS = 6  # 6 x 5m = 30-minute causal recency window
 
 
 def _causal_structure(high: np.ndarray, low: np.ndarray, close: np.ndarray, open_: np.ndarray, lag: int = 3):
-    """Computes strictly causal Swing Highs/Lows, HH/HL/LH/LL trend, BOS, CHoCH, FVG, Demand, Sweeps."""
+    """Computes strictly causal Swing Highs/Lows, HH/HL/LH/LL trend, BOS, CHoCH, FVG, Demand/Supply, Sweeps."""
     n = len(close)
     trend = np.zeros(n, dtype=np.int8)
     bos_bull = np.zeros(n, dtype=np.int8)
@@ -41,17 +43,19 @@ def _causal_structure(high: np.ndarray, low: np.ndarray, close: np.ndarray, open
     in_bull_fvg = np.zeros(n, dtype=np.int8)
     in_bear_fvg = np.zeros(n, dtype=np.int8)
     in_demand = np.zeros(n, dtype=np.int8)
+    in_supply = np.zeros(n, dtype=np.int8)
     sweep_low = np.zeros(n, dtype=np.int8)
     sweep_high = np.zeros(n, dtype=np.int8)
 
     last_sh, prev_sh = np.nan, np.nan
     last_sl, prev_sl = np.nan, np.nan
     cur_trend = 0
-    pending_choch = 0  # +1 bull CHoCH waiting for HL, -1 bear CHoCH waiting for LH
+    pending_choch = 0
 
     bull_fvg_lo, bull_fvg_hi = np.nan, np.nan
     bear_fvg_lo, bear_fvg_hi = np.nan, np.nan
     dem_lo, dem_hi = np.nan, np.nan
+    sup_z_lo, sup_z_hi = np.nan, np.nan
 
     tr = np.maximum(high - low, np.abs(high - np.roll(close, 1)))
     tr[0] = high[0] - low[0]
@@ -120,14 +124,23 @@ def _causal_structure(high: np.ndarray, low: np.ndarray, close: np.ndarray, open
         if high[i] < low[i - 2]:
             bear_fvg_lo, bear_fvg_hi = high[i], low[i - 2]
 
+        # Demand zone (red candle before strong green displacement)
         if not np.isnan(dem_hi) and low[i] <= dem_hi and high[i] >= dem_lo:
             in_demand[i] = 1
             if close[i] < dem_lo:
                 dem_lo, dem_hi = np.nan, np.nan
+        # Supply zone (green candle before strong red displacement)
+        if not np.isnan(sup_z_lo) and high[i] >= sup_z_lo and low[i] <= sup_z_hi:
+            in_supply[i] = 1
+            if close[i] > sup_z_hi:
+                sup_z_lo, sup_z_hi = np.nan, np.nan
 
         body = close[i] - open_[i]
-        if not np.isnan(atr_arr[i]) and atr_arr[i] > 0 and body > 1.8 * atr_arr[i] and close[i - 1] < open_[i - 1]:
-            dem_lo, dem_hi = low[i - 1], high[i - 1]
+        if not np.isnan(atr_arr[i]) and atr_arr[i] > 0:
+            if body > 1.8 * atr_arr[i] and close[i - 1] < open_[i - 1]:
+                dem_lo, dem_hi = low[i - 1], high[i - 1]
+            elif body < -1.8 * atr_arr[i] and close[i - 1] > open_[i - 1]:
+                sup_z_lo, sup_z_hi = low[i - 1], high[i - 1]
 
     return {
         "trend": trend, "bos_bull": bos_bull, "bos_bear": bos_bear,
@@ -135,7 +148,8 @@ def _causal_structure(high: np.ndarray, low: np.ndarray, close: np.ndarray, open
         "conf_rev_bull": conf_rev_bull, "conf_rev_bear": conf_rev_bear,
         "sup_lvl": sup_lvl, "res_lvl": res_lvl,
         "in_bull_fvg": in_bull_fvg, "in_bear_fvg": in_bear_fvg,
-        "in_demand": in_demand, "sweep_low": sweep_low, "sweep_high": sweep_high,
+        "in_demand": in_demand, "in_supply": in_supply,
+        "sweep_low": sweep_low, "sweep_high": sweep_high,
     }
 
 
@@ -210,9 +224,12 @@ def compute_symbol_primitives(df: pd.DataFrame) -> pd.DataFrame:
     s5 = _causal_structure(
         d["high"].to_numpy(), d["low"].to_numpy(), d["close"].to_numpy(), d["open"].to_numpy(), lag=3
     )
-    for k in ("trend", "bos_bull", "bos_bear", "choch_bull", "choch_bear", "conf_rev_bull", "conf_rev_bear",
-              "in_bull_fvg", "in_bear_fvg", "in_demand", "sweep_low", "sweep_high"):
+    for k in ("trend", "in_bull_fvg", "in_bear_fvg", "in_demand", "in_supply"):
         d[f"{k}_5m"] = pd.Series(s5[k]).shift(1).fillna(0).astype(np.int8)
+    for k in ("bos_bull", "bos_bear", "choch_bull", "choch_bear", "conf_rev_bull", "conf_rev_bear", "sweep_low", "sweep_high"):
+        d[f"{k}_5m"] = (
+            pd.Series(s5[k]).shift(1).rolling(EVENT_RECENCY_BARS, min_periods=1).max().fillna(0).astype(np.int8)
+        )
 
     atr_safe = atr20.replace(0, np.nan)
     d["dist_sup_5m"] = ((prev_c - pd.Series(s5["sup_lvl"]).shift(1)) / atr_safe).astype(np.float32)
@@ -222,17 +239,27 @@ def compute_symbol_primitives(df: pd.DataFrame) -> pd.DataFrame:
     m1h = _resample_and_align(d, "1h", "1h")
     m1d = _resample_and_align(d, "1D", "1d")
 
-    for col in ("trend_15m", "choch_bull_15m", "conf_rev_bull_15m", "in_bull_fvg_15m"):
+    for col in ("trend_15m", "in_bull_fvg_15m"):
         d[col] = m15[col].fillna(0).astype(np.int8) if col in m15 else np.int8(0)
-    for col in ("trend_1h", "bos_bull_1h", "conf_rev_bull_1h", "in_bull_fvg_1h", "in_demand_1h"):
+    for col in ("choch_bull_15m", "conf_rev_bull_15m"):
+        d[col] = (
+            m15[col].rolling(EVENT_RECENCY_BARS, min_periods=1).max().fillna(0).astype(np.int8)
+            if col in m15 else np.int8(0)
+        )
+
+    for col in ("trend_1h", "in_bull_fvg_1h", "in_demand_1h", "in_supply_1h"):
         d[col] = m1h[col].fillna(0).astype(np.int8) if col in m1h else np.int8(0)
+    for col in ("bos_bull_1h", "conf_rev_bull_1h"):
+        d[col] = (
+            m1h[col].rolling(EVENT_RECENCY_BARS, min_periods=1).max().fillna(0).astype(np.int8)
+            if col in m1h else np.int8(0)
+        )
 
     d["dist_sup_1h"] = ((prev_c - m1h["sup_lvl_1h"]) / atr_safe).astype(np.float32) if "sup_lvl_1h" in m1h else np.float32(np.nan)
     d["dist_res_1h"] = ((m1h["res_lvl_1h"] - prev_c) / atr_safe).astype(np.float32) if "res_lvl_1h" in m1h else np.float32(np.nan)
     d["dist_sup_1d"] = ((prev_c - m1d["sup_lvl_1d"]) / atr_safe).astype(np.float32) if "sup_lvl_1d" in m1d else np.float32(np.nan)
     d["dist_res_1d"] = ((m1d["res_lvl_1d"] - prev_c) / atr_safe).astype(np.float32) if "res_lvl_1d" in m1d else np.float32(np.nan)
 
-    # Horizon-matched causal ATRs for stop/target sizing (1H for MIS, 1D for CNC Swing)
     d["atr_1h"] = m1h["atr_1h"].astype(np.float32) if "atr_1h" in m1h else (atr20 * np.float32(3.5))
     d["atr_1d"] = m1d["atr_1d"].astype(np.float32) if "atr_1d" in m1d else (atr20 * np.float32(8.5))
     return d
@@ -251,6 +278,9 @@ def build_all_primitives(bars_5m: Dict[str, pd.DataFrame]) -> Tuple[Dict[str, pd
     ema20 = close_mat.ewm(span=20, adjust=False).mean()
     breadth = (close_mat > ema20).mean(axis=1).shift(1).fillna(0.5).astype(np.float32)
 
+    # Strictly causal 5-day cross-sectional relative strength rank [0.0, 1.0] (known pre-open)
+    rs_5d_rank = close_mat.pct_change(5).rank(axis=1, pct=True).shift(1).fillna(0.5).astype(np.float32)
+
     nifty_col = next((c for c in close_mat.columns if "NIFTYBEES" in c), close_mat.columns[0])
     nifty_s = close_mat[nifty_col]
     nifty_above = (nifty_s > nifty_s.ewm(span=50, adjust=False).mean()).shift(1).fillna(False).astype(np.int8)
@@ -264,6 +294,10 @@ def build_all_primitives(bars_5m: Dict[str, pd.DataFrame]) -> Tuple[Dict[str, pd
         ed["breadth_ratio"] = ed["date"].map(regime_df["breadth_ratio"]).fillna(0.5).astype(np.float32)
         ed["nifty_above_ema50"] = ed["date"].map(regime_df["nifty_above_ema50"]).fillna(0).astype(np.int8)
         ed["nifty_ret_1d"] = ed["date"].map(regime_df["nifty_ret_1d"]).fillna(0.0).astype(np.float32)
+        ed["rs_rank_5d"] = (
+            ed["date"].map(rs_5d_rank[sym]).fillna(0.5).astype(np.float32)
+            if sym in rs_5d_rank.columns else np.float32(0.5)
+        )
 
     return enriched, regime_df
 
