@@ -49,7 +49,6 @@ def _causal_structure(high: np.ndarray, low: np.ndarray, close: np.ndarray, open
     cur_trend = 0
     pending_choch = 0  # +1 bull CHoCH waiting for HL, -1 bear CHoCH waiting for LH
 
-    # Active unmitigated zones (most recent kept for O(1) speed)
     bull_fvg_lo, bull_fvg_hi = np.nan, np.nan
     bear_fvg_lo, bear_fvg_hi = np.nan, np.nan
     dem_lo, dem_hi = np.nan, np.nan
@@ -59,7 +58,6 @@ def _causal_structure(high: np.ndarray, low: np.ndarray, close: np.ndarray, open
     atr_arr = pd.Series(tr).rolling(14, min_periods=5).mean().to_numpy(dtype=np.float32)
 
     for i in range(2 * lag, n):
-        # 1. Causal pivot confirmation at center p = i - lag (only uses bars <= i)
         p = i - lag
         win_h = high[p - lag : i + 1]
         win_l = low[p - lag : i + 1]
@@ -84,7 +82,6 @@ def _causal_structure(high: np.ndarray, low: np.ndarray, close: np.ndarray, open
                 elif last_sl < prev_sl and (np.isnan(prev_sh) or last_sh <= prev_sh):
                     cur_trend = -1
 
-        # 2. BOS / CHoCH & Liquidity Sweeps evaluated on bar i against prior confirmed pivots
         if not np.isnan(last_sh):
             res_lvl[i] = last_sh
             if close[i] > last_sh:
@@ -109,7 +106,6 @@ def _causal_structure(high: np.ndarray, low: np.ndarray, close: np.ndarray, open
 
         trend[i] = cur_trend
 
-        # 3. Causal 3-candle FVG detection & mitigation check
         if not np.isnan(bull_fvg_hi) and low[i] <= bull_fvg_hi and high[i] >= bull_fvg_lo:
             in_bull_fvg[i] = 1
             if close[i] < bull_fvg_lo:
@@ -124,7 +120,6 @@ def _causal_structure(high: np.ndarray, low: np.ndarray, close: np.ndarray, open
         if high[i] < low[i - 2]:
             bear_fvg_lo, bear_fvg_hi = high[i], low[i - 2]
 
-        # 4. Causal Demand Zone (opposing red candle before strong green displacement > 1.8*ATR)
         if not np.isnan(dem_hi) and low[i] <= dem_hi and high[i] >= dem_lo:
             in_demand[i] = 1
             if close[i] < dem_lo:
@@ -160,9 +155,13 @@ def _resample_and_align(df_5m: pd.DataFrame, rule: str, suffix: str) -> pd.DataF
         htf["high"].to_numpy(), htf["low"].to_numpy(),
         htf["close"].to_numpy(), htf["open"].to_numpy(), lag=2,
     )
+    prev_c = htf["close"].shift(1)
+    tr = np.maximum(htf["high"] - htf["low"], np.maximum((htf["high"] - prev_c).abs(), (htf["low"] - prev_c).abs()))
+    atr14 = tr.rolling(14, min_periods=5).mean()
+
     feat = pd.DataFrame({"timestamp": htf["timestamp"]})
+    feat[f"atr_{suffix}"] = atr14.shift(1).astype(np.float32)
     for k, arr in st.items():
-        # Shift +1 completed HTF bar so 5m bars NEVER see an unfinished HTF candle
         feat[f"{k}_{suffix}"] = pd.Series(arr).shift(1)
 
     merged = pd.merge_asof(
@@ -180,7 +179,6 @@ def compute_symbol_primitives(df: pd.DataFrame) -> pd.DataFrame:
     d["is_circuit"] = ((d["high"] <= d["low"]) | (d["volume"] <= 0)).astype(np.int8)
     d["rupee_vol"] = (d["close"] * d["volume"]).astype(np.float32)
 
-    # Core 5m ATR, VWAP, RVOL, Candle geometry — strictly shifted by 1 bar
     prev_c = d["close"].shift(1)
     tr = np.maximum(d["high"] - d["low"], np.maximum((d["high"] - prev_c).abs(), (d["low"] - prev_c).abs()))
     atr20 = tr.rolling(20, min_periods=10).mean().shift(1).astype(np.float32)
@@ -209,7 +207,6 @@ def compute_symbol_primitives(df: pd.DataFrame) -> pd.DataFrame:
     prev_day_c = d["date"].map(day_close)
     d["gap_pct"] = ((day_open - prev_day_c) / prev_day_c).astype(np.float32)
 
-    # 5m causal structure (shifted +1 bar for entry decision at bar i open)
     s5 = _causal_structure(
         d["high"].to_numpy(), d["low"].to_numpy(), d["close"].to_numpy(), d["open"].to_numpy(), lag=3
     )
@@ -221,7 +218,6 @@ def compute_symbol_primitives(df: pd.DataFrame) -> pd.DataFrame:
     d["dist_sup_5m"] = ((prev_c - pd.Series(s5["sup_lvl"]).shift(1)) / atr_safe).astype(np.float32)
     d["dist_res_5m"] = ((pd.Series(s5["res_lvl"]).shift(1) - prev_c) / atr_safe).astype(np.float32)
 
-    # Higher Timeframe causal alignment: 15m, 1H, 1D
     m15 = _resample_and_align(d, "15min", "15m")
     m1h = _resample_and_align(d, "1h", "1h")
     m1d = _resample_and_align(d, "1D", "1d")
@@ -235,6 +231,10 @@ def compute_symbol_primitives(df: pd.DataFrame) -> pd.DataFrame:
     d["dist_res_1h"] = ((m1h["res_lvl_1h"] - prev_c) / atr_safe).astype(np.float32) if "res_lvl_1h" in m1h else np.float32(np.nan)
     d["dist_sup_1d"] = ((prev_c - m1d["sup_lvl_1d"]) / atr_safe).astype(np.float32) if "sup_lvl_1d" in m1d else np.float32(np.nan)
     d["dist_res_1d"] = ((m1d["res_lvl_1d"] - prev_c) / atr_safe).astype(np.float32) if "res_lvl_1d" in m1d else np.float32(np.nan)
+
+    # Horizon-matched causal ATRs for stop/target sizing (1H for MIS, 1D for CNC Swing)
+    d["atr_1h"] = m1h["atr_1h"].astype(np.float32) if "atr_1h" in m1h else (atr20 * np.float32(3.5))
+    d["atr_1d"] = m1d["atr_1d"].astype(np.float32) if "atr_1d" in m1d else (atr20 * np.float32(8.5))
     return d
 
 
@@ -277,7 +277,7 @@ def assert_zero_lookahead(sample_df: pd.DataFrame) -> None:
     mutated_in.loc[mutated_in.index[-50:], ["open", "high", "low", "close"]] *= 1.35
     mutated = compute_symbol_primitives(mutated_in)
 
-    check_cols = [c for c in PRIMITIVE_COLUMNS if c in base.columns]
+    check_cols = [c for c in list(PRIMITIVE_COLUMNS) + ["atr_1h", "atr_1d"] if c in base.columns]
     for col in check_cols:
         a = base[col].iloc[:340].to_numpy()
         b = mutated[col].iloc[:340].to_numpy()
