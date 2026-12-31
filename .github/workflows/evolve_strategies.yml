@@ -2,7 +2,7 @@ name: Evolve NSE Strategies
 
 on:
   schedule:
-    # Twice weekly (Wed & Sat at 02:30 UTC / 08:00 IST)
+    # Wed & Sat at 02:30 UTC (08:00 IST)
     - cron: "30 2 * * 3,6"
   workflow_dispatch:
     inputs:
@@ -15,11 +15,10 @@ on:
           - both
           - cnc_swing
           - mis_intraday
-      generations:
-        description: "Generations per run"
-        required: true
-        default: "2"
-        type: string
+
+concurrency:
+  group: nse-strategy-evolver-state
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -30,11 +29,9 @@ jobs:
     timeout-minutes: 90
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: "pip"
@@ -42,23 +39,23 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Restore persistent evolution state from Release
+      - name: Restore persistent state from Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p evolution_state
-          gh release download evolution-state --dir evolution_state --clobber || echo "No prior state found; starting fresh."
+          gh release download evolution-state --dir evolution_state --clobber || echo "Fresh start."
 
-      - name: Run self-learning evolution
+      - name: Run Research Notebook & Strategy Evolver
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_ID: ${{ secrets.TELEGRAM_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           MODE="${{ github.event.inputs.mode || 'both' }}"
-          GENS="${{ github.event.inputs.generations || '2' }}"
-          python3 run_evolver.py --mode "$MODE" --generations "$GENS"
+          python3 run_evolver.py --mode "$MODE"
 
-      - name: Persist updated evolution state to GitHub Release
+      - name: Save updated state to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -67,5 +64,5 @@ jobs:
           else
             gh release create evolution-state evolution_state/* \
               --title "Persistent Evolution State" \
-              --notes "Auto-updated ledger, population, and Hall of Fame."
+              --notes "Auto-updated research_notebook.json, ledgers, and Hall of Fame."
           fi
